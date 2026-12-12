@@ -1,0 +1,17 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+
+# Bundled macOS app & release archives (rebuild with Scripts/build_app.sh)
+ClaudeGuard.app/
+*.zip
+*.dmg
+
+# macOS system files
+.DS_Store
+._*
