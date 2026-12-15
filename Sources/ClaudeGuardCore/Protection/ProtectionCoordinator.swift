@@ -10,6 +10,8 @@ public struct CoordinatorUpdate: Sendable {
     public let shouldTriggerAlertPopup: Bool
     public let alertReasonTitle: String?
     public let alertReasonDetail: String?
+    public let shouldNotifyAutoRecovered: Bool
+    public let autoRecoveredSummary: String?
 }
 
 public actor ProtectionCoordinator {
@@ -20,6 +22,12 @@ public actor ProtectionCoordinator {
     private var firewallStatus = FirewallRuntimeStatus()
     private var baseline = RiskBaseline()
     private var auditEvents: [AuditEvent] = []
+    private static var auditLogFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSupport
+            .appendingPathComponent("ClaudeGuard", isDirectory: true)
+            .appendingPathComponent("audit.jsonl")
+    }
 
     private let systemProxyMonitor = SystemProxyMonitor()
     private let clashClient = ClashControllerClient()
@@ -27,6 +35,8 @@ public actor ProtectionCoordinator {
     private let firewallController = FirewallController()
 
     private var pollTask: Task<Void, Never>?
+    private var recoveryRecheckTask: Task<Void, Never>?
+    private var relaunchGuardTask: Task<Void, Never>?
     private var wakeGuardTask: Task<Void, Never>?
     private var isProbing = false
     private var consecutiveSoftFailures = 0
@@ -38,6 +48,7 @@ public actor ProtectionCoordinator {
 
     public init(config: ProtectionConfig = ProtectionConfig.load()) {
         self.config = config
+        self.auditEvents = Self.loadPersistedAuditEvents()
     }
 
     public func setUpdateHandler(_ handler: @escaping @Sendable (CoordinatorUpdate) -> Void) {
@@ -73,7 +84,7 @@ public actor ProtectionCoordinator {
             }
         }
 
-        appendLog(.info, title: "ClaudeGuard 启动", detail: "开始实时监测 macOS 代理与 Claude 网络路由（间隔 \(Int(config.pollIntervalSeconds))s）")
+        appendLog(.info, title: "ClaudeGuard 启动", detail: "开始实时监测 macOS 代理与 Claude 网络路由（正常状态守护间隔 \(Int(config.pollIntervalSeconds))s，熔断后每 \(Int(config.protectedRecheckIntervalMinutes)) 分钟自动复检）")
 
         if !config.monitoringEnabled {
             state = .paused
@@ -82,12 +93,18 @@ public actor ProtectionCoordinator {
         }
 
         await runCheckCycle(triggerSource: "启动首次体检")
-        startPollingLoop()
+        if !state.isProtected {
+            startPollingLoop()
+        }
     }
 
     public func stop() {
         pollTask?.cancel()
         pollTask = nil
+        recoveryRecheckTask?.cancel()
+        recoveryRecheckTask = nil
+        relaunchGuardTask?.cancel()
+        relaunchGuardTask = nil
         wakeGuardTask?.cancel()
         wakeGuardTask = nil
         systemProxyMonitor.stopObserving()
@@ -96,6 +113,8 @@ public actor ProtectionCoordinator {
     public func updateConfig(_ newConfig: ProtectionConfig) async {
         let intervalChanged = newConfig.pollIntervalSeconds != config.pollIntervalSeconds
         let monitoringChanged = newConfig.monitoringEnabled != config.monitoringEnabled
+        let recoveryChanged = newConfig.recoveryPolicy != config.recoveryPolicy ||
+            newConfig.protectedRecheckIntervalMinutes != config.protectedRecheckIntervalMinutes
         let clashChanged = newConfig.clashControllerURL != config.clashControllerURL ||
             newConfig.clashUnixSocketPath != config.clashUnixSocketPath ||
             newConfig.clashAutoDiscover != config.clashAutoDiscover ||
@@ -117,6 +136,8 @@ public actor ProtectionCoordinator {
             } else {
                 pollTask?.cancel()
                 pollTask = nil
+                recoveryRecheckTask?.cancel()
+                recoveryRecheckTask = nil
                 state = .paused
                 appendLog(.warning, title: "已暂停监控", detail: "用户手动暂停了实时网络监测")
                 emitUpdate()
@@ -124,7 +145,23 @@ public actor ProtectionCoordinator {
             return
         }
 
-        if intervalChanged && config.monitoringEnabled {
+        if case .protected(let reason, let triggeredAt, let isManual, let recovered, _) = state, recoveryChanged {
+            if !isManual && config.recoveryPolicy == .autoCheckEveryInterval {
+                pollTask?.cancel()
+                pollTask = nil
+                let next = nextRecoveryDate()
+                state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: false, networkRecoveredNow: recovered, nextRecheckAt: next)
+                startProtectedRecheckLoop()
+                startProtectedRelaunchGuardLoop()
+            } else {
+                recoveryRecheckTask?.cancel()
+                recoveryRecheckTask = nil
+                state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: recovered, nextRecheckAt: nil)
+                if config.monitoringEnabled {
+                    startPollingLoop()
+                }
+            }
+        } else if intervalChanged && config.monitoringEnabled && !state.isProtected {
             startPollingLoop()
         }
 
@@ -147,8 +184,49 @@ public actor ProtectionCoordinator {
         emitUpdate()
     }
 
-    public func refreshNow() async {
-        await runCheckCycle(triggerSource: "手动立即体检")
+    public func refreshNow() async -> String {
+        // Wait cleanly if a background probe is currently in flight
+        var waited = 0
+        while isProbing && waited < 35 {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            waited += 1
+        }
+
+        // If currently in automatic protection with interval auto-recovery, run the full zero-leak recovery check right now!
+        if case .protected(_, _, let isManual, _, _) = state, !isManual && config.recoveryPolicy == .autoCheckEveryInterval {
+            let recovered = await performProtectedRecoveryCheck(triggerSource: "手动立即体检")
+            let timeStr = DateFormatter.localizedString(from: latestSnapshot.timestamp, dateStyle: .none, timeStyle: .medium)
+            if recovered {
+                let countryStr = CountryCatalog.displayName(for: latestSnapshot.effectiveCountryCode)
+                return "体检通过 (\(timeStr))：代理与 Claude 路由已恢复正常（\(countryStr) · \(latestSnapshot.effectiveExitIP ?? "-")），已自动解除熔断！"
+            } else {
+                return "体检完成 (\(timeStr))：尚未恢复 — \(latestAssessment.summary)（已重置下一次 \(Int(config.protectedRecheckIntervalMinutes)) 分钟自动复检）"
+            }
+        }
+
+        firewallStatus = await firewallController.inspectStatus()
+        await runCheckCycle(triggerSource: "手动立即体检", forceEvenIfPaused: true)
+
+        let timeStr = DateFormatter.localizedString(from: latestSnapshot.timestamp, dateStyle: .none, timeStyle: .medium)
+        let exitStr = latestSnapshot.effectiveExitIP ?? "无出口 IP"
+        let countryStr = CountryCatalog.displayName(for: latestSnapshot.effectiveCountryCode)
+        let rttStr = latestSnapshot.claudeTrace.latencyMs.map { "\($0)ms" } ?? "-"
+        let summary: String
+        if latestAssessment.isHealthy {
+            summary = "体检完成 (\(timeStr))：代理正常 · \(countryStr) · \(exitStr) · 延迟 \(rttStr)"
+        } else {
+            summary = "体检完成 (\(timeStr))：发现异常 — \(latestAssessment.summary)"
+        }
+
+        appendLog(
+            latestAssessment.isHealthy ? .success : .warning,
+            title: "手动立即体检",
+            detail: summary,
+            ip: latestSnapshot.effectiveExitIP,
+            country: latestSnapshot.effectiveCountryCode
+        )
+        emitUpdate()
+        return summary
     }
 
     public func triggerManualProtection(reason: String = "用户手动启动断网保护") async {
@@ -162,6 +240,10 @@ public actor ProtectionCoordinator {
     public func releaseProtection(alsoRelaunchClaude: Bool = false, updateLockedBaseline: Bool = false) async {
         wakeGuardTask?.cancel()
         wakeGuardTask = nil
+        recoveryRecheckTask?.cancel()
+        recoveryRecheckTask = nil
+        relaunchGuardTask?.cancel()
+        relaunchGuardTask = nil
 
         let fwRes = await firewallController.disableBlock()
         let procOutcome = await ClaudeProcessController.resumeClaude()
@@ -202,6 +284,9 @@ public actor ProtectionCoordinator {
 
         if config.monitoringEnabled {
             await runCheckCycle(triggerSource: "解除保护后复检")
+            if !state.isProtected {
+                startPollingLoop()
+            }
         }
     }
 
@@ -212,7 +297,6 @@ public actor ProtectionCoordinator {
         let duration = max(2, Int(config.wakeGuardDurationSeconds.rounded()))
         appendLog(.warning, title: "检测到系统休眠唤醒", detail: "自动开启 \(duration) 秒瞬态保护窗，防止唤醒瞬间代理未就绪导致 Claude 直连泄露")
 
-        // Immediately lock network + freeze Claude for the wake grace window
         _ = await firewallController.enableBlock(config: config)
         if config.claudeProcessAction == .freeze {
             _ = await ClaudeProcessController.freezeClaude()
@@ -250,7 +334,7 @@ public actor ProtectionCoordinator {
             let top = latestAssessment.tripFindings.first
             await activateProtection(
                 reasonTitle: top?.title ?? "唤醒后代理尚未恢复安全",
-                reasonDetail: top?.detail ?? "已自动转入持续断网保护状态，请检查 Clash 后解除。",
+                reasonDetail: top?.detail ?? "已自动转入持续断网保护状态，将按策略定时复检并在恢复后自动解除。",
                 isManual: false
             )
         }
@@ -310,6 +394,7 @@ public actor ProtectionCoordinator {
 
     public func clearAuditLogs() {
         auditEvents.removeAll()
+        try? FileManager.default.removeItem(at: Self.auditLogFileURL)
         emitUpdate()
     }
 
@@ -329,6 +414,11 @@ public actor ProtectionCoordinator {
         let proxyTurnedOff = lastKnownSystemProxyEnabled && !newProxy.isAnyEnabled
         lastKnownSystemProxyEnabled = newProxy.isAnyEnabled
 
+        // While already protected under 5-minute interval auto-recovery, do not spam extra network probes on transient events
+        if case .protected(_, _, let isManual, _, _) = state, !isManual && config.recoveryPolicy == .autoCheckEveryInterval {
+            return
+        }
+
         // Instant zero-wait kill switch if System Proxy just switched OFF while TUN is NOT active!
         if proxyTurnedOff && config.instantTripOnSystemProxyDisabled && config.checkProxyOffline {
             let tun = await TunInterfaceMonitor.inspect(clashTunReported: latestSnapshot.clashStatus.tunEnabled)
@@ -347,7 +437,217 @@ public actor ProtectionCoordinator {
         await runCheckCycle(triggerSource: "系统网络事件(\(changedKey))")
     }
 
-    // MARK: - Core Polling & Evaluation Loop
+    // MARK: - Protected 5-Minute Auto-Recovery Loop (Zero-Leak Two-Phase Verification)
+
+    private func nextRecoveryDate() -> Date {
+        let seconds = max(60.0, config.protectedRecheckIntervalMinutes * 60.0)
+        return Date().addingTimeInterval(seconds)
+    }
+
+    private func startProtectedRecheckLoop() {
+        recoveryRecheckTask?.cancel()
+        recoveryRecheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let sleepSeconds = await self.secondsUntilNextRecheck()
+                if sleepSeconds > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+                }
+                if Task.isCancelled { return }
+                let stillProtected = await self.isInIntervalAutoRecoveryState()
+                guard stillProtected else { return }
+                let recovered = await self.performProtectedRecoveryCheck(triggerSource: "熔断后定时自动复检")
+                if recovered { return }
+            }
+        }
+    }
+
+    private func secondsUntilNextRecheck() -> Double {
+        if case .protected(_, _, _, _, let next) = state, let next {
+            return max(1.0, next.timeIntervalSinceNow)
+        }
+        return max(60.0, config.protectedRecheckIntervalMinutes * 60.0)
+    }
+
+    private func isInIntervalAutoRecoveryState() -> Bool {
+        if case .protected(_, _, let isManual, _, _) = state {
+            return !isManual && config.recoveryPolicy == .autoCheckEveryInterval
+        }
+        return false
+    }
+
+    private func startProtectedRelaunchGuardLoop() {
+        relaunchGuardTask?.cancel()
+        relaunchGuardTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                let active = await self.enforceRelaunchGuardOnly()
+                if !active { return }
+            }
+        }
+    }
+
+    private func enforceRelaunchGuardOnly() async -> Bool {
+        guard state.isProtected else { return false }
+        guard config.blockClaudeRelaunchWhileProtected else { return true }
+        let proc = await ClaudeProcessController.inspectStatus()
+        latestSnapshot.claudeProcess = proc
+        if proc.isRunning {
+            if config.claudeProcessAction == .terminate {
+                _ = await ClaudeProcessController.terminateClaude()
+                latestSnapshot.claudeProcess = await ClaudeProcessController.inspectStatus()
+                appendLog(.warning, title: "拦截 Claude 启动", detail: "保护期间检测到 Claude Desktop 启动，已自动关闭防止裸连。")
+                emitUpdate()
+            } else if config.claudeProcessAction == .freeze && !proc.isFrozen {
+                _ = await ClaudeProcessController.freezeClaude()
+                latestSnapshot.claudeProcess = await ClaudeProcessController.inspectStatus()
+                appendLog(.warning, title: "拦截新启动的 Claude 进程", detail: "保护期间检测到活跃 Claude 进程，已重新冻结。")
+                emitUpdate()
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    private func performProtectedRecoveryCheck(triggerSource: String) async -> Bool {
+        guard case .protected(let reason, let triggeredAt, let isManual, _, _) = state else {
+            return false
+        }
+        guard !isProbing else { return false }
+        isProbing = true
+        defer { isProbing = false }
+
+        // PHASE 1: Probe Proxy / TUN / Clash / Neutral Canary while Firewall & Process Freeze remain fully ON
+        let systemProxy = SystemProxyMonitor.readCurrentProxyStatus()
+        lastKnownSystemProxyEnabled = systemProxy.isAnyEnabled
+        let clashStatus = await clashClient.inspect(config: config)
+        let tunStatus = await TunInterfaceMonitor.inspect(clashTunReported: clashStatus.tunEnabled)
+
+        var phase1Snapshot = await probeEngine.runFullProbe(
+            config: config,
+            systemProxy: systemProxy,
+            tunStatus: tunStatus,
+            clashStatus: clashStatus,
+            isCurrentlyProtected: true
+        )
+        phase1Snapshot.claudeProcess = await ClaudeProcessController.inspectStatus()
+        latestSnapshot = phase1Snapshot
+
+        if let direct = phase1Snapshot.directIP {
+            baseline.lastKnownDirectIP = direct
+        }
+
+        let phase1Assessment = RiskEvaluator.evaluate(snapshot: phase1Snapshot, config: config, baseline: baseline)
+        latestAssessment = phase1Assessment
+
+        if !phase1Assessment.isHealthy {
+            let next = (!isManual && config.recoveryPolicy == .autoCheckEveryInterval) ? nextRecoveryDate() : nil
+            state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: false, nextRecheckAt: next)
+            appendLog(
+                .warning,
+                title: "\(triggerSource)：代理尚未恢复",
+                detail: "\(phase1Assessment.summary)（保持断网保护，将在 \(Int(config.protectedRecheckIntervalMinutes)) 分钟后再次复检）",
+                ip: phase1Snapshot.effectiveExitIP,
+                country: phase1Snapshot.effectiveCountryCode
+            )
+            emitUpdate()
+            return false
+        }
+
+        // PHASE 2 (Zero-Leak Real Claude Route Verification):
+        // Because Claude Desktop is frozen (SIGSTOP) or not running, it CANNOT transmit any packets while we briefly
+        // lift pf/hosts to verify the REAL claude.ai/cdn-cgi/trace + api.anthropic.com route!
+        let proc = phase1Snapshot.claudeProcess
+        let safeToProbeRealClaude = !proc.isRunning || proc.isFrozen
+
+        if safeToProbeRealClaude && (config.enablePFFirewallBlock || config.enableHostsBlackhole) {
+            _ = await firewallController.disableBlock()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+
+            var phase2Snapshot = await probeEngine.runFullProbe(
+                config: config,
+                systemProxy: systemProxy,
+                tunStatus: tunStatus,
+                clashStatus: clashStatus,
+                isCurrentlyProtected: false
+            )
+            phase2Snapshot.claudeProcess = await ClaudeProcessController.inspectStatus()
+
+            // Evaluate against strict security rules (clear transient drift baseline since node may legitimately have been fixed)
+            let recoveryBaseline = RiskBaseline(
+                previousSafeExitIP: nil,
+                previousSafeCountry: nil,
+                lastKnownDirectIP: baseline.lastKnownDirectIP,
+                hadTunPreviously: false
+            )
+            let phase2Assessment = RiskEvaluator.evaluate(snapshot: phase2Snapshot, config: config, baseline: recoveryBaseline)
+            latestSnapshot = phase2Snapshot
+            latestAssessment = phase2Assessment
+
+            if !phase2Assessment.isHealthy {
+                // Real claude.ai route STILL unhealthy -> immediately re-lock firewall while Claude stayed frozen!
+                _ = await firewallController.enableBlock(config: config)
+                firewallStatus = await firewallController.inspectStatus()
+                let next = (!isManual && config.recoveryPolicy == .autoCheckEveryInterval) ? nextRecoveryDate() : nil
+                state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: false, nextRecheckAt: next)
+                appendLog(
+                    .warning,
+                    title: "\(triggerSource)：Claude 真实路由仍异常",
+                    detail: "通用代理可用，但实测 claude.ai 未通过：\(phase2Assessment.summary)（Claude 全程保持冻结，已立即重新落锁，\(Int(config.protectedRecheckIntervalMinutes)) 分钟后复检）",
+                    ip: phase2Snapshot.effectiveExitIP,
+                    country: phase2Snapshot.effectiveCountryCode
+                )
+                emitUpdate()
+                return false
+            }
+        } else {
+            // Process is not frozen (user chose network-only mode): lift firewall only now that Phase 1 passed
+            _ = await firewallController.disableBlock()
+        }
+
+        // BOTH PHASES PASSED -> Auto-release protection, unfreeze Claude, cancel 5-min timer, resume normal protection!
+        recoveryRecheckTask?.cancel()
+        recoveryRecheckTask = nil
+        relaunchGuardTask?.cancel()
+        relaunchGuardTask = nil
+
+        let procRes = await ClaudeProcessController.resumeClaude()
+        latestSnapshot.claudeProcess = await ClaudeProcessController.inspectStatus()
+        firewallStatus = await firewallController.inspectStatus()
+        consecutiveSoftFailures = 0
+        consecutiveHealthyChecks = 0
+
+        // Refresh safe baseline with verified route
+        baseline.previousSafeExitIP = latestSnapshot.effectiveExitIP
+        baseline.previousSafeCountry = latestSnapshot.effectiveCountryCode
+        baseline.hadTunPreviously = latestSnapshot.tunStatus.isTunActive
+
+        state = config.monitoringEnabled ? .safe : .paused
+        let countryStr = CountryCatalog.displayName(for: latestSnapshot.effectiveCountryCode)
+        let recoveredSummary = "出口 \(latestSnapshot.effectiveExitIP ?? "-") · \(countryStr) · 延迟 \(latestSnapshot.claudeTrace.latencyMs.map { "\($0)ms" } ?? "-")；\(procRes.message)"
+
+        appendLog(
+            .success,
+            title: "\(triggerSource)通过 · 已自动解除熔断",
+            detail: recoveredSummary,
+            ip: latestSnapshot.effectiveExitIP,
+            country: latestSnapshot.effectiveCountryCode
+        )
+
+        if config.monitoringEnabled {
+            startPollingLoop()
+        }
+
+        emitUpdate(
+            notifyAutoRecovered: true,
+            autoRecoveredSummary: recoveredSummary
+        )
+        return true
+    }
+
+    // MARK: - Core Normal-State Polling & Evaluation Loop
 
     private func startPollingLoop() {
         pollTask?.cancel()
@@ -367,8 +667,8 @@ public actor ProtectionCoordinator {
         return UInt64(secs * 1_000_000_000)
     }
 
-    private func runCheckCycle(triggerSource: String) async {
-        guard config.monitoringEnabled else { return }
+    private func runCheckCycle(triggerSource: String, forceEvenIfPaused: Bool = false) async {
+        guard config.monitoringEnabled || forceEvenIfPaused else { return }
         guard !isProbing else { return }
         isProbing = true
         defer { isProbing = false }
@@ -411,20 +711,18 @@ public actor ProtectionCoordinator {
         let assessment = RiskEvaluator.evaluate(snapshot: snapshot, config: config, baseline: baseline)
         latestAssessment = assessment
 
-        // Update direct IP baseline whenever known
         if let direct = snapshot.directIP {
             baseline.lastKnownDirectIP = direct
         }
 
         switch state {
         case .paused:
-            break
-
-        case .wakeGuard:
-            // Wake guard countdown owns state transition
             emitUpdate()
 
-        case .protected(let reason, let triggeredAt, let isManual, _):
+        case .wakeGuard:
+            emitUpdate()
+
+        case .protected(let reason, let triggeredAt, let isManual, _, let nextRecheck):
             if assessment.isHealthy {
                 consecutiveHealthyChecks += 1
                 if !isManual && config.recoveryPolicy == .autoAfterHealthyStreak && consecutiveHealthyChecks >= config.autoRecoveryHealthyStreak {
@@ -432,11 +730,11 @@ public actor ProtectionCoordinator {
                     await releaseProtection(alsoRelaunchClaude: false)
                     return
                 } else {
-                    state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: true)
+                    state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: true, nextRecheckAt: nextRecheck)
                 }
             } else {
                 consecutiveHealthyChecks = 0
-                state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: false)
+                state = .protected(reason: reason, triggeredAt: triggeredAt, isManual: isManual, networkRecoveredNow: false, nextRecheckAt: nextRecheck)
             }
             emitUpdate()
 
@@ -466,12 +764,10 @@ public actor ProtectionCoordinator {
                     emitUpdate()
                 }
             } else {
-                // Healthy!
                 let wasNotSafe = (state != .safe)
                 consecutiveSoftFailures = 0
                 state = .safe
 
-                // Record safe baseline for subsequent drift detection
                 if let ip = snapshot.effectiveExitIP {
                     baseline.previousSafeExitIP = ip
                 }
@@ -500,7 +796,7 @@ public actor ProtectionCoordinator {
     private func activateProtection(reasonTitle: String, reasonDetail: String, isManual: Bool) async {
         var actionLogs: [String] = []
 
-        // Layer 1: Process protection FIRST (sub-millisecond, instantly stops traffic even via bad proxy nodes!)
+        // Layer 1: Process protection FIRST (sub-millisecond)
         switch config.claudeProcessAction {
         case .freeze:
             let outcome = await ClaudeProcessController.freezeClaude()
@@ -530,11 +826,29 @@ public actor ProtectionCoordinator {
         firewallStatus = await firewallController.inspectStatus()
         consecutiveHealthyChecks = 0
 
+        let useIntervalRecheck = !isManual && config.recoveryPolicy == .autoCheckEveryInterval
+        let nextRecheckAt: Date? = useIntervalRecheck ? nextRecoveryDate() : nil
+
+        if useIntervalRecheck {
+            // Stop high-frequency polling while locked; run recovery check strictly every N minutes (default 5 min)
+            pollTask?.cancel()
+            pollTask = nil
+            startProtectedRecheckLoop()
+            startProtectedRelaunchGuardLoop()
+            actionLogs.append("已启动每 \(Int(config.protectedRecheckIntervalMinutes)) 分钟自动复检，恢复正常后将自动解除熔断")
+        } else {
+            recoveryRecheckTask?.cancel()
+            recoveryRecheckTask = nil
+            relaunchGuardTask?.cancel()
+            relaunchGuardTask = nil
+        }
+
         state = .protected(
             reason: reasonTitle,
             triggeredAt: Date(),
             isManual: isManual,
-            networkRecoveredNow: false
+            networkRecoveredNow: false,
+            nextRecheckAt: nextRecheckAt
         )
 
         let fullDetail = "\(reasonDetail)\n执行动作：\(actionLogs.joined(separator: "；"))"
@@ -570,15 +884,50 @@ public actor ProtectionCoordinator {
             countryCode: country
         )
         auditEvents.insert(event, at: 0)
-        if auditEvents.count > 500 {
-            auditEvents.removeLast(auditEvents.count - 500)
+        if auditEvents.count > 1000 {
+            auditEvents.removeLast(auditEvents.count - 1000)
+        }
+        Self.persistAuditEvents(auditEvents)
+    }
+
+    private static func loadPersistedAuditEvents() -> [AuditEvent] {
+        guard let text = try? String(contentsOf: auditLogFileURL, encoding: .utf8) else {
+            return []
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var loaded: [AuditEvent] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            if let data = line.data(using: .utf8),
+               let ev = try? decoder.decode(AuditEvent.self, from: data) {
+                loaded.append(ev)
+            }
+        }
+        return loaded.sorted { $0.timestamp > $1.timestamp }
+    }
+
+    private static func persistAuditEvents(_ events: [AuditEvent]) {
+        let url = auditLogFileURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let lines = events.prefix(1000).compactMap { ev -> String? in
+                guard let data = try? encoder.encode(ev) else { return nil }
+                return String(data: data, encoding: .utf8)
+            }
+            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            // Non-fatal: keep in-memory logs
         }
     }
 
     private func emitUpdate(
         triggerAlert: Bool = false,
         alertTitle: String? = nil,
-        alertDetail: String? = nil
+        alertDetail: String? = nil,
+        notifyAutoRecovered: Bool = false,
+        autoRecoveredSummary: String? = nil
     ) {
         let update = CoordinatorUpdate(
             state: state,
@@ -589,7 +938,9 @@ public actor ProtectionCoordinator {
             latestEvent: auditEvents.first,
             shouldTriggerAlertPopup: triggerAlert,
             alertReasonTitle: alertTitle,
-            alertReasonDetail: alertDetail
+            alertReasonDetail: alertDetail,
+            shouldNotifyAutoRecovered: notifyAutoRecovered,
+            autoRecoveredSummary: autoRecoveredSummary
         )
         updateHandler?(update)
     }

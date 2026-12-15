@@ -151,6 +151,12 @@ struct RulesTabView: View {
                     )
                     Divider()
                     ruleToggle(
+                        title: "代理在线但远程探测超时时也触发熔断（高延迟/SSH 隧道建议关闭）",
+                        subtitle: "关闭时：只要本地代理端口与 Clash 分流正常，偶发远程超时仅黄灯提示，不强行冻结打断工作",
+                        binding: boolBinding(\.tripOnProbeTimeout)
+                    )
+                    Divider()
+                    ruleToggle(
                         title: "Mac 休眠唤醒瞬态保护窗（强烈推荐）",
                         subtitle: "合盖唤醒瞬间先临时锁定 Claude，等待代理恢复安全后再放行，杜绝唤醒 1~3 秒裸奔",
                         binding: boolBinding(\.enableWakeFromSleepGuard)
@@ -244,7 +250,7 @@ struct RulesTabView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("熔断后恢复策略")
                                 .font(.system(size: 13, weight: .medium))
-                            Text("默认安全后等待人工确认；也可选连续多次体检通过后自动解除")
+                            Text("推荐「定时复检自动解除」：仅在触发自动熔断后按周期复检，正常则自动解除熔断；正常态下不运行该任务")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -254,18 +260,34 @@ struct RulesTabView: View {
                                 Text(p.title).tag(p)
                             }
                         }
-                        .frame(width: 260)
+                        .frame(width: 290)
+                    }
+                    if vm.config.recoveryPolicy == .autoCheckEveryInterval {
+                        HStack {
+                            Text("熔断后自动复检周期：每 \(Int(vm.config.protectedRecheckIntervalMinutes)) 分钟一次（正常即自动解除）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.blue)
+                            Slider(value: binding(\.protectedRecheckIntervalMinutes), in: 1...30, step: 1)
+                                .frame(width: 210)
+                            Spacer()
+                        }
                     }
                     Divider()
-                    HStack(spacing: 24) {
+                    HStack(spacing: 20) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("巡检频率：每 \(Int(vm.config.pollIntervalSeconds)) 秒")
+                            Text("正常态守护频率：每 \(Int(vm.config.pollIntervalSeconds)) 秒")
                                 .font(.system(size: 12, weight: .medium))
-                            Slider(value: binding(\.pollIntervalSeconds), in: 2...20, step: 1)
-                                .frame(width: 210)
+                            Slider(value: binding(\.pollIntervalSeconds), in: 3...60, step: 1)
+                                .frame(width: 190)
                         }
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("网络抖动容错：连续 \(vm.config.softFailureThreshold) 次失败再熔断")
+                            Text("单次探测超时：\(Int(vm.config.probeTimeoutSeconds)) 秒")
+                                .font(.system(size: 12, weight: .medium))
+                            Slider(value: binding(\.probeTimeoutSeconds), in: 4...20, step: 1)
+                                .frame(width: 170)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("网络抖动容错：连续 \(vm.config.softFailureThreshold) 次")
                                 .font(.system(size: 12, weight: .medium))
                             Slider(
                                 value: Binding(
@@ -275,7 +297,7 @@ struct RulesTabView: View {
                                 in: 1...5,
                                 step: 1
                             )
-                            .frame(width: 210)
+                            .frame(width: 170)
                         }
                         Spacer()
                     }

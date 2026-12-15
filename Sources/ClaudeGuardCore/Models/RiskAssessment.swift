@@ -92,13 +92,18 @@ public enum ProtectionState: Equatable, Sendable {
     case safe
     case warning(reason: String, consecutiveFailures: Int, threshold: Int)
     case wakeGuard(remainingSeconds: Int)
-    case protected(reason: String, triggeredAt: Date, isManual: Bool, networkRecoveredNow: Bool)
+    case protected(reason: String, triggeredAt: Date, isManual: Bool, networkRecoveredNow: Bool, nextRecheckAt: Date?)
     case paused
 
     public var isProtected: Bool {
         if case .protected = self { return true }
         if case .wakeGuard = self { return true }
         return false
+    }
+
+    public var nextRecheckDate: Date? {
+        if case .protected(_, _, _, _, let next) = self { return next }
+        return nil
     }
 
     public var statusTitle: String {
@@ -109,11 +114,17 @@ public enum ProtectionState: Equatable, Sendable {
             return "网络波动 (\(count)/\(threshold)) · \(reason)"
         case .wakeGuard(let sec):
             return "唤醒保护锁 (\(sec)s) · 等待代理就绪"
-        case .protected(_, _, let isManual, let recovered):
+        case .protected(_, _, let isManual, let recovered, let nextRecheck):
             if isManual {
                 return recovered ? "已手动熔断保护 · 当前代理已可用" : "已手动熔断保护"
             }
-            return recovered ? "已自动熔断 · 代理已恢复，待确认解除" : "已触发断网保护！"
+            if recovered {
+                return "已自动熔断 · 代理已恢复，待确认解除"
+            }
+            if nextRecheck != nil {
+                return "已触发断网保护 · 定时自动复检中"
+            }
+            return "已触发断网保护！"
         case .paused:
             return "监控已暂停"
         }

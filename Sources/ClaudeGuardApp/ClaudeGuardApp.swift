@@ -118,6 +118,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewModel.onShowEmergencyAlert = { [weak self] title, detail in
             self?.showEmergencyAlertPanel(title: title, detail: detail)
         }
+        viewModel.onDismissEmergencyAlert = { [weak self] in
+            self?.alertPanel?.close()
+            self?.alertPanel = nil
+        }
         viewModel.onOpenDashboard = { [weak self] in
             self?.showDashboardWindow()
         }

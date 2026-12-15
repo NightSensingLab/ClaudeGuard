@@ -9,7 +9,7 @@ struct EmergencyAlertView: View {
     let onDismiss: () -> Void
 
     private var isRecoveredNow: Bool {
-        if case .protected(_, _, _, let recovered) = vm.state {
+        if case .protected(_, _, _, let recovered, _) = vm.state {
             return recovered
         }
         return !vm.state.isProtected
@@ -53,7 +53,7 @@ struct EmergencyAlertView: View {
                 Text(
                     isRecoveredNow
                         ? "当前复检：代理路由已恢复安全 (\(CountryCatalog.displayName(for: vm.snapshot.effectiveCountryCode)) · \(vm.snapshot.effectiveExitIP ?? "-"))"
-                        : "当前复检：代理仍处于风险或故障状态，请先切回安全节点。"
+                        : (vm.recoveryCountdownText.map { "将在 \($0) 后自动复检，代理恢复正常将自动解除熔断（也可随时手动点「立即体检」）。" } ?? "当前复检：代理仍处于风险或故障状态，请先切回安全节点。")
                 )
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(isRecoveredNow ? .green : .orange)

@@ -24,6 +24,9 @@ public final class GuardViewModel: ObservableObject {
     @Published public var isWorkingOnFirewall = false
     @Published public var firewallActionFeedback: String?
     @Published public var launchAtLoginEnabled: Bool = false
+    @Published public var isManualChecking: Bool = false
+    @Published public var lastManualCheckFeedback: String?
+    @Published public var recoveryCountdownText: String?
 
     @Published public var activeAlertTitle: String?
     @Published public var activeAlertDetail: String?
@@ -45,10 +48,12 @@ public final class GuardViewModel: ObservableObject {
 
     public let coordinator: ProtectionCoordinator
     public var onShowEmergencyAlert: ((String, String) -> Void)?
+    public var onDismissEmergencyAlert: (() -> Void)?
     public var onOpenDashboard: (() -> Void)?
     public var onStatusBarNeedsRefresh: (() -> Void)?
 
     private var hasStarted = false
+    private var countdownTimer: Timer?
 
     public init() {
         let loaded = ProtectionConfig.load()
@@ -107,6 +112,15 @@ public final class GuardViewModel: ObservableObject {
         }
 
         onStatusBarNeedsRefresh?()
+        syncRecoveryCountdownTimer()
+
+        if update.shouldNotifyAutoRecovered, let summary = update.autoRecoveredSummary {
+            self.lastManualCheckFeedback = "自动复检通过，已自动解除断网保护：\(summary)"
+            onDismissEmergencyAlert?()
+            if config.sendSystemNotification {
+                postLocalNotification(title: "ClaudeGuard 已自动解除断网保护", body: summary, isCritical: false)
+            }
+        }
 
         if update.shouldTriggerAlertPopup, let title = update.alertReasonTitle, let detail = update.alertReasonDetail {
             self.activeAlertTitle = title
@@ -116,10 +130,42 @@ public final class GuardViewModel: ObservableObject {
                 NSSound.beep()
             }
             if config.sendSystemNotification {
-                postLocalNotification(title: "ClaudeGuard 断网保护已触发", body: "\(title)\n\(detail)")
+                postLocalNotification(title: "ClaudeGuard 断网保护已触发", body: "\(title)\n\(detail)", isCritical: true)
             }
             onShowEmergencyAlert?(title, detail)
         }
+    }
+
+    private func syncRecoveryCountdownTimer() {
+        if let nextDate = state.nextRecheckDate {
+            updateCountdownText(target: nextDate)
+            if countdownTimer == nil {
+                countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, let target = self.state.nextRecheckDate else {
+                            self?.stopRecoveryCountdownTimer()
+                            return
+                        }
+                        self.updateCountdownText(target: target)
+                    }
+                }
+            }
+        } else {
+            stopRecoveryCountdownTimer()
+        }
+    }
+
+    private func stopRecoveryCountdownTimer() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        recoveryCountdownText = nil
+    }
+
+    private func updateCountdownText(target: Date) {
+        let secs = max(0, Int(target.timeIntervalSinceNow.rounded(.up)))
+        let mins = secs / 60
+        let rem = secs % 60
+        recoveryCountdownText = String(format: "%02d:%02d", mins, rem)
     }
 
     // MARK: - Actions
@@ -134,7 +180,15 @@ public final class GuardViewModel: ObservableObject {
     }
 
     public func refreshNow() {
-        Task { await coordinator.refreshNow() }
+        guard !isManualChecking else { return }
+        isManualChecking = true
+        lastManualCheckFeedback = "正在执行全链路体检（系统代理 / TUN / Clash / 出口 IP / 直连防泄）..."
+        Task { [weak self] in
+            guard let self else { return }
+            let summary = await self.coordinator.refreshNow()
+            self.isManualChecking = false
+            self.lastManualCheckFeedback = summary
+        }
     }
 
     public func triggerManualProtection() {
@@ -252,12 +306,12 @@ public final class GuardViewModel: ObservableObject {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
-    private func postLocalNotification(title: String, body: String) {
+    private func postLocalNotification(title: String, body: String, isCritical: Bool = true) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .defaultCritical
+        content.sound = isCritical ? .defaultCritical : .default
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }

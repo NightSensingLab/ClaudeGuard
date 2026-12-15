@@ -9,6 +9,12 @@ struct MonitorTabView: View {
         ScrollView {
             VStack(spacing: 16) {
                 heroBanner
+                if let checkFeedback = vm.lastManualCheckFeedback {
+                    manualCheckBanner(checkFeedback)
+                }
+                if !vm.assessment.findings.isEmpty {
+                    findingsDetailCard
+                }
                 if !vm.firewallStatus.isReadyForZeroPromptKillSwitch {
                     firewallInstallPromptBanner
                 }
@@ -47,9 +53,18 @@ struct MonitorTabView: View {
                 Button {
                     vm.refreshNow()
                 } label: {
-                    Label("立即体检", systemImage: "arrow.clockwise")
+                    if vm.isManualChecking {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("体检中...")
+                        }
+                    } else {
+                        Label("立即体检", systemImage: "arrow.clockwise")
+                    }
                 }
                 .buttonStyle(.bordered)
+                .disabled(vm.isManualChecking)
 
                 if vm.state.isProtected {
                     Button {
@@ -82,27 +97,114 @@ struct MonitorTabView: View {
     }
 
     private var heroSubtitle: String {
+        let lastCheckStr = DateFormatter.localizedString(from: vm.snapshot.timestamp, dateStyle: .none, timeStyle: .medium)
         switch vm.state {
-        case .protected(let reason, let at, _, let recovered):
+        case .protected(let reason, let at, let isManual, let recovered, _):
             let timeStr = DateFormatter.localizedString(from: at, dateStyle: .none, timeStyle: .medium)
             if recovered {
-                return "于 \(timeStr) 熔断（\(reason)）。当前探测显示代理已恢复安全，确认无误后点击右侧「解除保护」。"
+                return "于 \(timeStr) 熔断（\(reason)）· 最近复检 \(lastCheckStr)：代理已恢复安全，确认无误后点击右侧「解除保护」。"
             }
-            return "于 \(timeStr) 触发断网保护：\(reason)。Claude 出站已被阻断，防止直连或脏 IP 封号。"
+            if !isManual, let countdown = vm.recoveryCountdownText {
+                return "于 \(timeStr) 触发断网保护：\(reason) · 下次自动复检倒计时 \(countdown)（正常将自动解除熔断，点「立即体检」可提前复检）。"
+            }
+            return "于 \(timeStr) 触发断网保护：\(reason) · 最近复检 \(lastCheckStr)（下方卡片可查看具体异常项）。"
         case .safe:
             let country = CountryCatalog.displayName(for: vm.snapshot.effectiveCountryCode)
             let ip = vm.snapshot.effectiveExitIP ?? "-"
             let latency = vm.snapshot.claudeTrace.latencyMs.map { "\($0) ms" } ?? "-"
-            return "出口 \(ip) · \(country) · 延迟 \(latency) · 最近体检 \(DateFormatter.localizedString(from: vm.snapshot.timestamp, dateStyle: .none, timeStyle: .medium))"
+            return "出口 \(ip) · \(country) · 延迟 \(latency) · 最近体检 \(lastCheckStr)"
         case .warning(let reason, let c, let t):
-            return "检测到波动（第 \(c)/\(t) 次）：\(reason)。如持续异常将自动熔断。"
+            return "检测到波动（第 \(c)/\(t) 次）：\(reason) · 最近体检 \(lastCheckStr)"
         case .wakeGuard(let sec):
             return "休眠唤醒保护窗倒计时 \(sec) 秒，确保 Clash 代理就绪后再放行 Claude Desktop。"
         case .paused:
-            return "实时监控已暂停。点击菜单栏或右上角随时恢复。"
+            return "实时监控已暂停（仍可点「立即体检」手动单次检测）· 上次体检 \(lastCheckStr)"
         case .initializing:
             return "正在执行首次代理与 Claude 链路探测..."
         }
+    }
+
+    private func manualCheckBanner(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            if vm.isManualChecking {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: vm.assessment.isHealthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(vm.assessment.isHealthy ? .green : .orange)
+            }
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+            Spacer()
+            if !vm.isManualChecking {
+                Button {
+                    vm.lastManualCheckFeedback = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill((vm.isManualChecking ? Color.blue : (vm.assessment.isHealthy ? Color.green : Color.orange)).opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder((vm.isManualChecking ? Color.blue : (vm.assessment.isHealthy ? Color.green : Color.orange)).opacity(0.28))
+                )
+        )
+    }
+
+    private var findingsDetailCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("当前风控诊断详情 (\(vm.assessment.findings.count) 项)", systemImage: "stethoscope")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(vm.assessment.isHealthy ? .orange : .red)
+                Spacer()
+                if vm.state.isProtected && vm.assessment.isHealthy {
+                    Button {
+                        vm.releaseProtection(alsoRelaunchClaude: false)
+                    } label: {
+                        Label("确认安全并解除保护", systemImage: "lock.open.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                }
+            }
+            ForEach(vm.assessment.findings) { finding in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: finding.severity >= .softTrip ? "xmark.octagon.fill" : "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(finding.severity >= .softTrip ? .red : .orange)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(finding.title)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(finding.detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill((vm.assessment.isHealthy ? Color.orange : Color.red).opacity(0.07))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder((vm.assessment.isHealthy ? Color.orange : Color.red).opacity(0.26))
+                )
+        )
     }
 
     private var firewallInstallPromptBanner: some View {

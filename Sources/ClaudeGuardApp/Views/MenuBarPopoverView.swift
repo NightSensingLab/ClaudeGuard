@@ -48,11 +48,17 @@ struct MenuBarPopoverView: View {
             Button {
                 vm.refreshNow()
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
+                if vm.isManualChecking {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(vm.isManualChecking)
             .help("立即执行全链路体检")
         }
         .padding(12)
@@ -68,8 +74,14 @@ struct MenuBarPopoverView: View {
 
     private var subtitleText: String {
         switch vm.state {
-        case .protected(let reason, _, _, let recovered):
-            return recovered ? "原触发原因：\(reason)（当前代理已检测安全）" : reason
+        case .protected(let reason, _, let isManual, let recovered, _):
+            if recovered {
+                return "原触发原因：\(reason)（当前代理已检测安全）"
+            }
+            if !isManual, let countdown = vm.recoveryCountdownText {
+                return "\(reason) · \(countdown) 后自动复检"
+            }
+            return reason
         case .safe:
             let node = vm.snapshot.clashStatus.effectiveNodeName ?? vm.snapshot.activeRouteModeText
             return "当前节点：\(node)"

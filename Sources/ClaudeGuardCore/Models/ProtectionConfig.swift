@@ -36,6 +36,7 @@ public enum ClaudeProcessAction: String, Codable, CaseIterable, Sendable, Identi
 }
 
 public enum RecoveryPolicy: String, Codable, CaseIterable, Sendable, Identifiable {
+    case autoCheckEveryInterval = "auto_interval"
     case manualConfirm = "manual"
     case autoAfterHealthyStreak = "auto"
 
@@ -43,8 +44,9 @@ public enum RecoveryPolicy: String, Codable, CaseIterable, Sendable, Identifiabl
 
     public var title: String {
         switch self {
-        case .manualConfirm: return "安全后需手动确认解除 (推荐)"
-        case .autoAfterHealthyStreak: return "连续安全检测通过后自动解除"
+        case .autoCheckEveryInterval: return "熔断后定时复检，正常即自动解除 (推荐 · 默认5分钟)"
+        case .manualConfirm: return "安全后需手动确认解除"
+        case .autoAfterHealthyStreak: return "高频复检连续通过后自动解除"
         }
     }
 }
@@ -68,9 +70,9 @@ public enum ProxyExpectationMode: String, Codable, CaseIterable, Sendable, Ident
 public struct ProtectionConfig: Codable, Equatable, Sendable {
     // MARK: - Monitoring cadence & tolerance
     public var monitoringEnabled: Bool = true
-    public var pollIntervalSeconds: Double = 4.0
-    public var probeTimeoutSeconds: Double = 4.5
-    public var softFailureThreshold: Int = 2
+    public var pollIntervalSeconds: Double = 10.0
+    public var probeTimeoutSeconds: Double = 10.0
+    public var softFailureThreshold: Int = 3
     public var autoRecoveryHealthyStreak: Int = 3
 
     // MARK: - Proxy expectation
@@ -92,6 +94,7 @@ public struct ProtectionConfig: Codable, Equatable, Sendable {
     public var checkIPv6Leak: Bool = true
     public var checkDNSPollution: Bool = true
     public var checkAnthropicEndpointHealth: Bool = true
+    public var tripOnProbeTimeout: Bool = false
     public var checkClashDirectMode: Bool = true
     public var checkClashClaudeChainDirect: Bool = true
     public var checkClashBlockedNodeKeywords: Bool = true
@@ -121,7 +124,8 @@ public struct ProtectionConfig: Codable, Equatable, Sendable {
     public var blockClaudeRelaunchWhileProtected: Bool = true
 
     // MARK: - Alerts & Recovery
-    public var recoveryPolicy: RecoveryPolicy = .manualConfirm
+    public var recoveryPolicy: RecoveryPolicy = .autoCheckEveryInterval
+    public var protectedRecheckIntervalMinutes: Double = 5.0
     public var showFloatingEmergencyAlert: Bool = true
     public var sendSystemNotification: Bool = true
     public var playAlertSound: Bool = true
@@ -132,6 +136,62 @@ public struct ProtectionConfig: Codable, Equatable, Sendable {
     public var protectedCIDRs: [String] = ProtectionConfig.defaultProtectedCIDRs
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ProtectionConfig()
+        monitoringEnabled = try c.decodeIfPresent(Bool.self, forKey: .monitoringEnabled) ?? d.monitoringEnabled
+        pollIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .pollIntervalSeconds) ?? d.pollIntervalSeconds
+        probeTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .probeTimeoutSeconds) ?? d.probeTimeoutSeconds
+        softFailureThreshold = try c.decodeIfPresent(Int.self, forKey: .softFailureThreshold) ?? d.softFailureThreshold
+        autoRecoveryHealthyStreak = try c.decodeIfPresent(Int.self, forKey: .autoRecoveryHealthyStreak) ?? d.autoRecoveryHealthyStreak
+        proxyExpectationMode = try c.decodeIfPresent(ProxyExpectationMode.self, forKey: .proxyExpectationMode) ?? d.proxyExpectationMode
+        customProxyHost = try c.decodeIfPresent(String.self, forKey: .customProxyHost) ?? d.customProxyHost
+        customProxyPort = try c.decodeIfPresent(Int.self, forKey: .customProxyPort) ?? d.customProxyPort
+        useCustomProxyOverride = try c.decodeIfPresent(Bool.self, forKey: .useCustomProxyOverride) ?? d.useCustomProxyOverride
+        checkProxyOffline = try c.decodeIfPresent(Bool.self, forKey: .checkProxyOffline) ?? d.checkProxyOffline
+        instantTripOnSystemProxyDisabled = try c.decodeIfPresent(Bool.self, forKey: .instantTripOnSystemProxyDisabled) ?? d.instantTripOnSystemProxyDisabled
+        checkProxyBypassListForClaude = try c.decodeIfPresent(Bool.self, forKey: .checkProxyBypassListForClaude) ?? d.checkProxyBypassListForClaude
+        checkTunDropped = try c.decodeIfPresent(Bool.self, forKey: .checkTunDropped) ?? d.checkTunDropped
+        checkBlockedCountries = try c.decodeIfPresent(Bool.self, forKey: .checkBlockedCountries) ?? d.checkBlockedCountries
+        checkAllowedCountryWhitelist = try c.decodeIfPresent(Bool.self, forKey: .checkAllowedCountryWhitelist) ?? d.checkAllowedCountryWhitelist
+        checkDirectIPLeak = try c.decodeIfPresent(Bool.self, forKey: .checkDirectIPLeak) ?? d.checkDirectIPLeak
+        checkExitIPChanged = try c.decodeIfPresent(Bool.self, forKey: .checkExitIPChanged) ?? d.checkExitIPChanged
+        checkExitCountryChanged = try c.decodeIfPresent(Bool.self, forKey: .checkExitCountryChanged) ?? d.checkExitCountryChanged
+        checkIPv6Leak = try c.decodeIfPresent(Bool.self, forKey: .checkIPv6Leak) ?? d.checkIPv6Leak
+        checkDNSPollution = try c.decodeIfPresent(Bool.self, forKey: .checkDNSPollution) ?? d.checkDNSPollution
+        checkAnthropicEndpointHealth = try c.decodeIfPresent(Bool.self, forKey: .checkAnthropicEndpointHealth) ?? d.checkAnthropicEndpointHealth
+        tripOnProbeTimeout = try c.decodeIfPresent(Bool.self, forKey: .tripOnProbeTimeout) ?? d.tripOnProbeTimeout
+        checkClashDirectMode = try c.decodeIfPresent(Bool.self, forKey: .checkClashDirectMode) ?? d.checkClashDirectMode
+        checkClashClaudeChainDirect = try c.decodeIfPresent(Bool.self, forKey: .checkClashClaudeChainDirect) ?? d.checkClashClaudeChainDirect
+        checkClashBlockedNodeKeywords = try c.decodeIfPresent(Bool.self, forKey: .checkClashBlockedNodeKeywords) ?? d.checkClashBlockedNodeKeywords
+        warnOnDatacenterOrWarpAnomaly = try c.decodeIfPresent(Bool.self, forKey: .warnOnDatacenterOrWarpAnomaly) ?? d.warnOnDatacenterOrWarpAnomaly
+        enableWakeFromSleepGuard = try c.decodeIfPresent(Bool.self, forKey: .enableWakeFromSleepGuard) ?? d.enableWakeFromSleepGuard
+        wakeGuardDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .wakeGuardDurationSeconds) ?? d.wakeGuardDurationSeconds
+        allowedCountries = try c.decodeIfPresent(Set<String>.self, forKey: .allowedCountries) ?? d.allowedCountries
+        blockedCountries = try c.decodeIfPresent(Set<String>.self, forKey: .blockedCountries) ?? d.blockedCountries
+        lockedExitIP = try c.decodeIfPresent(String.self, forKey: .lockedExitIP) ?? d.lockedExitIP
+        lockedExitCountry = try c.decodeIfPresent(String.self, forKey: .lockedExitCountry) ?? d.lockedExitCountry
+        blockedNodeKeywords = try c.decodeIfPresent([String].self, forKey: .blockedNodeKeywords) ?? d.blockedNodeKeywords
+        clashAutoDiscover = try c.decodeIfPresent(Bool.self, forKey: .clashAutoDiscover) ?? d.clashAutoDiscover
+        clashControllerURL = try c.decodeIfPresent(String.self, forKey: .clashControllerURL) ?? d.clashControllerURL
+        clashUnixSocketPath = try c.decodeIfPresent(String.self, forKey: .clashUnixSocketPath) ?? d.clashUnixSocketPath
+        clashSecret = try c.decodeIfPresent(String.self, forKey: .clashSecret) ?? d.clashSecret
+        clashClaudeGroupNames = try c.decodeIfPresent([String].self, forKey: .clashClaudeGroupNames) ?? d.clashClaudeGroupNames
+        enablePFFirewallBlock = try c.decodeIfPresent(Bool.self, forKey: .enablePFFirewallBlock) ?? d.enablePFFirewallBlock
+        enableHostsBlackhole = try c.decodeIfPresent(Bool.self, forKey: .enableHostsBlackhole) ?? d.enableHostsBlackhole
+        enableClashConnectionKill = try c.decodeIfPresent(Bool.self, forKey: .enableClashConnectionKill) ?? d.enableClashConnectionKill
+        claudeProcessAction = try c.decodeIfPresent(ClaudeProcessAction.self, forKey: .claudeProcessAction) ?? d.claudeProcessAction
+        blockClaudeRelaunchWhileProtected = try c.decodeIfPresent(Bool.self, forKey: .blockClaudeRelaunchWhileProtected) ?? d.blockClaudeRelaunchWhileProtected
+        recoveryPolicy = try c.decodeIfPresent(RecoveryPolicy.self, forKey: .recoveryPolicy) ?? d.recoveryPolicy
+        protectedRecheckIntervalMinutes = try c.decodeIfPresent(Double.self, forKey: .protectedRecheckIntervalMinutes) ?? d.protectedRecheckIntervalMinutes
+        showFloatingEmergencyAlert = try c.decodeIfPresent(Bool.self, forKey: .showFloatingEmergencyAlert) ?? d.showFloatingEmergencyAlert
+        sendSystemNotification = try c.decodeIfPresent(Bool.self, forKey: .sendSystemNotification) ?? d.sendSystemNotification
+        playAlertSound = try c.decodeIfPresent(Bool.self, forKey: .playAlertSound) ?? d.playAlertSound
+        showLatencyInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showLatencyInMenuBar) ?? d.showLatencyInMenuBar
+        protectedDomains = try c.decodeIfPresent([String].self, forKey: .protectedDomains) ?? d.protectedDomains
+        protectedCIDRs = try c.decodeIfPresent([String].self, forKey: .protectedCIDRs) ?? d.protectedCIDRs
+    }
 
     public static let defaultProtectedDomains: [String] = [
         "claude.ai",

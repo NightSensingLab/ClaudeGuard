@@ -124,8 +124,19 @@ public enum RiskEvaluator {
             }
 
             if config.checkClashBlockedNodeKeywords && !config.blockedNodeKeywords.isEmpty {
-                let nodeCandidates = ([snapshot.clashStatus.effectiveNodeName] + snapshot.clashStatus.activeClaudeConnections.flatMap(\.chains))
-                    .compactMap { $0 }
+                // Prefer actual active Claude connection chains; only fall back to activeClaudeNode if the matched group
+                // is dedicated to Claude/Anthropic/AI (avoid false alarms when general PROXY/节点选择 uses HK while Claude has its own rule!)
+                let nodeCandidates: [String]
+                if !snapshot.clashStatus.activeClaudeConnections.isEmpty {
+                    nodeCandidates = snapshot.clashStatus.activeClaudeConnections.flatMap(\.chains)
+                } else if let grp = snapshot.clashStatus.activeClaudeGroup?.lowercased(),
+                          (grp.contains("claude") || grp.contains("anthropic") || grp == "ai" || grp.contains("ai ")),
+                          let node = snapshot.clashStatus.activeClaudeNode {
+                    nodeCandidates = [node]
+                } else {
+                    nodeCandidates = []
+                }
+
                 if let matched = findBlockedKeyword(in: nodeCandidates, keywords: config.blockedNodeKeywords) {
                     findings.append(RiskFinding(
                         category: .clashBlockedNode,
@@ -141,6 +152,7 @@ public enum RiskEvaluator {
         if snapshot.claudeTrace.reachable {
             let exitIP = snapshot.effectiveExitIP
             let country = snapshot.effectiveCountryCode
+            let isRecoveryCanary = snapshot.claudeTrace.sourceEndpoint.contains("恢复探测")
 
             // 5a. Direct IP leak check (Compare Claude exit IP against known real direct IP)
             let referenceDirectIP = snapshot.directIP ?? baseline.lastKnownDirectIP
@@ -159,7 +171,7 @@ public enum RiskEvaluator {
                     category: .blockedCountry,
                     severity: .criticalTrip,
                     title: "出口地区属于 Anthropic 高危封号区：\(CountryCatalog.displayName(for: country))",
-                    detail: "当前 Claude 出口 IP \(exitIP ?? "-") 归属 \(CountryCatalog.displayName(for: country))，极易触发风控封号。"
+                    detail: "当前出口 IP \(exitIP ?? "-") 归属 \(CountryCatalog.displayName(for: country))，极易触发风控封号。"
                 ))
             }
 
@@ -175,20 +187,24 @@ public enum RiskEvaluator {
                 }
             }
 
-            // 5d. Locked Exit IP / IP drift check
+            // 5d. Locked Exit IP / IP drift check (downgraded to advisory during recovery canary probe, since cloudflare.com may use a different Clash group than claude.ai)
             if let lockedIP = config.lockedExitIP, !lockedIP.isEmpty, let exitIP, exitIP != lockedIP {
                 findings.append(RiskFinding(
                     category: .exitIPChanged,
-                    severity: .criticalTrip,
-                    title: "出口 IP 偏离锁定值",
-                    detail: "已锁定安全出口 IP \(lockedIP)，当前漂移为 \(exitIP)。"
+                    severity: isRecoveryCanary ? .warning : .criticalTrip,
+                    title: isRecoveryCanary ? "复检探针出口与锁定 IP 不同" : "出口 IP 偏离锁定值",
+                    detail: isRecoveryCanary
+                        ? "保护期间经通用探针测得出口 \(exitIP)（锁定值 \(lockedIP)）；解除保护后将重新按 claude.ai 实际规则校验。"
+                        : "已锁定安全出口 IP \(lockedIP)，当前漂移为 \(exitIP)。"
                 ))
             } else if config.checkExitIPChanged, let prevIP = baseline.previousSafeExitIP, let exitIP, exitIP != prevIP {
                 findings.append(RiskFinding(
                     category: .exitIPChanged,
-                    severity: .criticalTrip,
-                    title: "检测到出口 IP 突然跳变",
-                    detail: "Claude 出口 IP 从 \(prevIP) 跳变为 \(exitIP)（防止节点频繁切换触发风控）。"
+                    severity: isRecoveryCanary ? .warning : .criticalTrip,
+                    title: isRecoveryCanary ? "复检探针出口 IP 与保护前不同" : "检测到出口 IP 突然跳变",
+                    detail: isRecoveryCanary
+                        ? "保护期间通用探针出口为 \(exitIP)（保护前 claude.ai 出口为 \(prevIP)）；确认代理正常后可点击「解除保护」重测 claude.ai。"
+                        : "Claude 出口 IP 从 \(prevIP) 跳变为 \(exitIP)（防止节点频繁切换触发风控）。"
                 ))
             }
 
@@ -196,16 +212,20 @@ public enum RiskEvaluator {
             if let lockedCountry = config.lockedExitCountry?.uppercased(), !lockedCountry.isEmpty, let country, country != lockedCountry {
                 findings.append(RiskFinding(
                     category: .exitCountryChanged,
-                    severity: .criticalTrip,
-                    title: "出口国家偏离锁定值",
-                    detail: "已锁定国家 \(CountryCatalog.displayName(for: lockedCountry))，当前变为 \(CountryCatalog.displayName(for: country))。"
+                    severity: isRecoveryCanary ? .warning : .criticalTrip,
+                    title: isRecoveryCanary ? "复检探针地区与锁定国家不同" : "出口国家偏离锁定值",
+                    detail: isRecoveryCanary
+                        ? "保护期间通用探针测得 \(CountryCatalog.displayName(for: country))（锁定值 \(CountryCatalog.displayName(for: lockedCountry))）。"
+                        : "已锁定国家 \(CountryCatalog.displayName(for: lockedCountry))，当前变为 \(CountryCatalog.displayName(for: country))。"
                 ))
             } else if config.checkExitCountryChanged, let prevCountry = baseline.previousSafeCountry, let country, country != prevCountry {
                 findings.append(RiskFinding(
                     category: .exitCountryChanged,
-                    severity: .criticalTrip,
-                    title: "出口国家发生跨区跳变",
-                    detail: "Claude 出口地区从 \(CountryCatalog.displayName(for: prevCountry)) 跳变为 \(CountryCatalog.displayName(for: country))。"
+                    severity: isRecoveryCanary ? .warning : .criticalTrip,
+                    title: isRecoveryCanary ? "复检探针地区与保护前基准不同" : "出口国家发生跨区跳变",
+                    detail: isRecoveryCanary
+                        ? "保护期间通用探针走 \(CountryCatalog.displayName(for: country))（保护前 claude.ai 基准为 \(CountryCatalog.displayName(for: prevCountry))），这在 Clash 分流模式下属正常现象；确认无误后可点击「解除保护」。"
+                        : "Claude 出口地区从 \(CountryCatalog.displayName(for: prevCountry)) 跳变为 \(CountryCatalog.displayName(for: country))。"
                 ))
             }
 
@@ -258,13 +278,14 @@ public enum RiskEvaluator {
                 }
             }
         } else {
-            // Claude trace probe failed (network fault or proxy dead)
+            // Claude trace probe failed / timed out while local proxy & Clash are STILL online.
+            // A slow/jittery remote tunnel does NOT fall back to direct or leak local IP, so only trip if user explicitly opts into tripOnProbeTimeout!
             if !findings.contains(where: { $0.category == .proxyOffline || $0.category == .tunDropped }) {
                 findings.append(RiskFinding(
                     category: .claudeUnreachable,
-                    severity: .softTrip,
-                    title: "Claude 代理链路探测失败",
-                    detail: snapshot.claudeTrace.errorMessage ?? "无法通过代理访问 claude.ai，代理节点可能故障或超时。"
+                    severity: config.tripOnProbeTimeout ? .softTrip : .warning,
+                    title: config.tripOnProbeTimeout ? "Claude 代理链路探测失败" : "Claude 链路探测超时（代理仍在线，无直连风险）",
+                    detail: (snapshot.claudeTrace.errorMessage ?? "通过代理探测 claude.ai 超时") + (config.tripOnProbeTimeout ? "" : "；本地代理与分流策略正常，不触发强制断网。")
                 ))
             }
         }

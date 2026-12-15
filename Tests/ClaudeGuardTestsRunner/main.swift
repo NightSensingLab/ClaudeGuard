@@ -279,6 +279,55 @@ struct ClaudeGuardTestsRunner {
             try expect(NetworkProbeEngine.parseDirectIPResponse("<html>blocked</html>") == nil)
         }
 
+        run("Recovery neutral canary probe does not false-block on cross-group country drift") {
+            let cfg = ProtectionConfig()
+            var snap = makeHealthySnapshot()
+            snap.claudeTrace.sourceEndpoint = "cloudflare.com/cdn-cgi/trace (恢复探测)"
+            snap.claudeTrace.countryCode = "US"
+            snap.claudeTrace.exitIP = "192.0.2.55"
+            let baseline = RiskBaseline(previousSafeExitIP: "198.51.100.10", previousSafeCountry: "IT")
+            let res = RiskEvaluator.evaluate(snapshot: snap, config: cfg, baseline: baseline)
+            try expect(res.isHealthy, "Neutral canary in allowed country US should allow recovery, got \(res.findings)")
+            try expect(res.findings.contains { $0.category == .exitCountryChanged && $0.severity == .warning })
+        }
+
+        run("Legacy ProtectionConfig JSON decodes cleanly with new 5-minute recovery defaults") {
+            let legacyJSON = #"{"monitoringEnabled":true,"pollIntervalSeconds":4.0,"recoveryPolicy":"manual"}"#.data(using: .utf8)!
+            let decoded = try JSONDecoder().decode(ProtectionConfig.self, from: legacyJSON)
+            try expect(decoded.recoveryPolicy == .manualConfirm)
+            try expect(decoded.protectedRecheckIntervalMinutes == 5.0)
+            try expect(decoded.probeTimeoutSeconds == 10.0)
+            try expect(decoded.tripOnProbeTimeout == false)
+
+            let fresh = ProtectionConfig()
+            try expect(fresh.recoveryPolicy == .autoCheckEveryInterval)
+            try expect(fresh.protectedRecheckIntervalMinutes == 5.0)
+            try expect(fresh.tripOnProbeTimeout == false)
+        }
+
+        run("Probe timeout while proxy & Clash are online warns without freezing by default") {
+            var cfg = ProtectionConfig()
+            var snap = makeHealthySnapshot()
+            snap.claudeTrace = ClaudeTraceResult(reachable: false, errorMessage: "The request timed out.")
+            let warnOnly = RiskEvaluator.evaluate(snapshot: snap, config: cfg, baseline: RiskBaseline())
+            try expect(warnOnly.isHealthy, "Default tripOnProbeTimeout=false should not trip when proxy & Clash are healthy")
+            try expect(warnOnly.findings.contains { $0.category == .claudeUnreachable && $0.severity == .warning })
+
+            cfg.tripOnProbeTimeout = true
+            let strictTrip = RiskEvaluator.evaluate(snapshot: snap, config: cfg, baseline: RiskBaseline())
+            try expect(!strictTrip.isHealthy && strictTrip.hasSoftTrip)
+        }
+
+        run("Generic Clash group on HK does not false-trip when Claude uses its own rule") {
+            let cfg = ProtectionConfig()
+            var snap = makeHealthySnapshot()
+            snap.clashStatus.activeClaudeGroup = "🚀 节点选择"
+            snap.clashStatus.activeClaudeNode = "🇭🇰 香港 01"
+            snap.clashStatus.activeClaudeConnections = []
+            let res = RiskEvaluator.evaluate(snapshot: snap, config: cfg, baseline: RiskBaseline())
+            try expect(res.isHealthy, "Generic PROXY group on HK should not false-trip when Claude trace is IT")
+        }
+
         print("\n=== Live Local Smoke Diagnostic (Read-Only) ===")
         let liveProxy = SystemProxyMonitor.readCurrentProxyStatus()
         let clashClient = ClashControllerClient()
